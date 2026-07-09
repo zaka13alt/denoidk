@@ -1,44 +1,67 @@
-Deno.serve((req: Request) => {
-  const url = new URL(req.url);
-  const target = "https://catclass.net/";
-  const path = url.pathname + url.search;
-  const targetUrl = new URL(path, target).toString();
+import http from 'node:http';
 
-  const headers = new Headers(req.headers);
-  headers.delete("cf-connecting-ip"); // if any
-  headers.set("referer", target);
-  headers.set("origin", target);
+const TARGET_HOST = 'https://catclass.net/';
+const PORT = process.env.PORT || 3000;
 
-  return fetch(targetUrl, {
-    method: req.method,
-    headers,
-    redirect: "follow",
-    body: req.body,
-  }).then(async (res) => {
-    let body = await res.text();
+const server = http.createServer(async (req, res) => {
+  try {
+    // 1. Build target URL
+    const targetUrl = new URL(req.url, TARGET_HOST);
 
-    const proxyOrigin = url.origin;
-    const targetHost = new URL(target).host;
-    body = body.replace(
-      new RegExp(`https?://${targetHost.replace('.', '\\.')}`, 'gi'),
-      proxyOrigin
+    // 2. Prepare request headers
+    const headers = new Headers(req.headers);
+    headers.delete('cf-connecting-ip');
+    headers.delete('x-forwarded-for');
+    headers.set('referer', TARGET_HOST);
+    headers.set('origin', TARGET_HOST);
+
+    // 3. Configure fetch options
+    const init = {
+      method: req.method,
+      headers: headers,
+      redirect: 'follow',
+      // Pass the request stream directly for POST/PUT bodies
+      body: ['GET', 'HEAD'].includes(req.method) ? undefined : req,
+      duplex: 'half' // Required in Node.js for streaming request bodies
+    };
+
+    // 4. Fetch from target
+    const targetResponse = await fetch(targetUrl, init);
+
+    // 5. Prepare response headers
+    const responseHeaders = new Headers(targetResponse.headers);
+    responseHeaders.set('Access-Control-Allow-Origin', '*');
+    responseHeaders.set('Access-Control-Allow-Methods', 'GET, POST, HEAD, OPTIONS');
+    responseHeaders.delete('x-frame-options');
+    responseHeaders.delete('content-security-policy');
+    responseHeaders.set('x-frame-options', 'ALLOW');
+    responseHeaders.set('cache-control', 'no-store, no-cache');
+
+    // 6. Write status and headers to client
+    res.writeHead(
+      targetResponse.status, 
+      targetResponse.statusText, 
+      Object.fromEntries(responseHeaders.entries())
     );
-    body = body.replace(
-      new RegExp(`//${targetHost.replace('.', '\\.')}`, 'gi'),
-      `//${url.host}`
-    );
 
-    const newHeaders = new Headers(res.headers);
-    newHeaders.set("Access-Control-Allow-Origin", "*");
-    newHeaders.set("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS");
-    newHeaders.delete("x-frame-options");
-    newHeaders.delete("content-security-policy");
-    newHeaders.set("x-frame-options", "ALLOW");
-    newHeaders.set("cache-control", "no-store, no-cache");
+    // 7. Stream the response body
+    if (targetResponse.body) {
+      const reader = targetResponse.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        res.write(value);
+      }
+    }
+    res.end();
 
-    return new Response(body, {
-      status: res.status,
-      headers: newHeaders,
-    });
-  }).catch(() => new Response("pr0xy dead, report this to .gg/22mEef6mTB if this stays...", { status: 500 }));
+  } catch (error) {
+    console.error('Proxy error:', error);
+    res.writeHead(500, { 'Content-Type': 'text/plain' });
+    res.end('Internal Server Error');
+  }
+});
+
+server.listen(PORT, () => {
+  console.log(`Proxy server running on port ${PORT}`);
 });
